@@ -1,0 +1,461 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { Calendar, RefreshCw, Download, Trophy, AlertCircle, Search, AlertTriangle } from 'lucide-react';
+
+// --- Config ---
+const DEFAULT_RANKING_URL = "https://raw.githubusercontent.com/robiningelbrecht/wca-rest-api/master/api/rank/HK/single/skewb.json";
+const PROXY_URL = "https://api.allorigins.win/raw?url=";
+
+// --- Utils ---
+const formatTime = (centiseconds) => {
+    if (centiseconds === -1) return "DNF";
+    if (centiseconds === -2) return "DNS";
+    const s = Math.floor(centiseconds / 100);
+    const cs = centiseconds % 100;
+    const m = Math.floor(s / 60);
+    const rs = s % 60;
+    const paddedCs = cs.toString().padStart(2, '0');
+    const paddedRs = rs.toString().padStart(2, '0');
+    
+    if (m > 0) return `${m}:${paddedRs}.${paddedCs}`;
+    return `${rs}.${paddedCs}`;
+};
+
+// Helper to fetch with retry and proxy fallback
+const smartFetch = async (url) => {
+    try {
+        const response = await fetch(url);
+        // Note: github raw often returns 404 for missing files, but sometimes 200 with 404 text if behind some proxies
+        if (!response.ok) throw new Error(`Direct fetch failed: ${response.statusText}`);
+        return await response.json();
+    } catch (err) {
+        // Fallback to proxy
+        console.log("Direct fetch failed, trying proxy...", err);
+        const proxyUrl = `${PROXY_URL}${encodeURIComponent(url)}`;
+        const proxyResponse = await fetch(proxyUrl);
+        if (!proxyResponse.ok) throw new Error(`Proxy fetch failed: ${proxyResponse.statusText}`);
+        return await proxyResponse.json();
+    }
+};
+
+// Queue manager to prevent rate limiting/browser hanging
+class RequestQueue {
+    constructor(concurrency = 5) {
+        this.concurrency = concurrency;
+        this.running = 0;
+        this.queue = [];
+    }
+
+    add(fn) {
+        return new Promise((resolve, reject) => {
+            this.queue.push({ fn, resolve, reject });
+            this.process();
+        });
+    }
+
+    process() {
+        if (this.running >= this.concurrency || this.queue.length === 0) return;
+        
+        this.running++;
+        const { fn, resolve, reject } = this.queue.shift();
+
+        fn().then(resolve).catch(reject).finally(() => {
+            this.running--;
+            this.process();
+        });
+    }
+}
+
+const requestQueue = new RequestQueue(8); // 8 concurrent requests
+
+// --- Components ---
+
+const ProgressBar = ({ current, total, label }) => {
+    const percentage = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+    return (
+        <div className="w-full mb-4">
+            <div className="flex justify-between text-xs uppercase font-semibold text-slate-500 mb-1">
+                <span>{label}</span>
+                <span>{percentage}% ({current}/{total})</span>
+            </div>
+            <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
+                <div 
+                    className="bg-blue-600 h-2.5 rounded-full transition-all duration-300" 
+                    style={{ width: `${percentage}%` }}
+                ></div>
+            </div>
+        </div>
+    );
+};
+
+const RankingTable = ({ data, loading }) => {
+    if (loading) {
+        return (
+            <div className="flex flex-col items-center justify-center py-20 text-slate-400">
+                <div className="animate-spin mb-4 text-blue-500"><RefreshCw size={24} /></div>
+                <p>Crunching the numbers...</p>
+            </div>
+        );
+    }
+
+    if (data.length === 0) {
+        return (
+            <div className="text-center py-20 text-slate-400 border-2 border-dashed border-slate-200 rounded-xl">
+                <p>No results found for this date.</p>
+                <p className="text-sm mt-2 text-slate-500">Try selecting a more recent date.</p>
+            </div>
+        );
+    }
+
+    return (
+        <div className="overflow-x-auto bg-white rounded-xl shadow-sm border border-slate-200">
+            <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
+                    <tr>
+                        <th className="px-6 py-4 w-16">#</th>
+                        <th className="px-6 py-4">Name</th>
+                        <th className="px-6 py-4">WCA ID</th>
+                        <th className="px-6 py-4">Competition</th>
+                        <th className="px-6 py-4">Date</th>
+                        <th className="px-6 py-4 text-right">Time</th>
+                    </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                    {data.map((row, index) => (
+                        <tr key={row.personId} className="hover:bg-slate-50 transition-colors">
+                            <td className="px-6 py-4 font-mono text-slate-400">
+                                {index + 1}
+                            </td>
+                            <td className="px-6 py-4 font-medium text-slate-900">
+                                <a 
+                                    href={`https://www.worldcubeassociation.org/persons/${row.personId}`} 
+                                    target="_blank" 
+                                    rel="noreferrer"
+                                    className="hover:text-blue-600 hover:underline"
+                                >
+                                    {row.name}
+                                </a>
+                            </td>
+                            <td className="px-6 py-4 font-mono text-xs text-slate-500">
+                                {row.personId}
+                            </td>
+                            <td className="px-6 py-4 text-slate-600 truncate max-w-[200px]" title={row.compName}>
+                                {row.compName}
+                            </td>
+                            <td className="px-6 py-4 text-slate-500 whitespace-nowrap">
+                                {row.date}
+                            </td>
+                            <td className="px-6 py-4 text-right font-mono font-bold text-blue-600">
+                                {formatTime(row.best)}
+                            </td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
+    );
+};
+
+export default function App() {
+    // State
+    const [rankingUrl, setRankingUrl] = useState(DEFAULT_RANKING_URL);
+    const [status, setStatus] = useState("idle"); // idle, fetching_list, fetching_people, fetching_comps, ready, error
+    const [errorMsg, setErrorMsg] = useState("");
+    const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+    
+    // Progress State
+    const [progress, setProgress] = useState({ current: 0, total: 0, label: "" });
+
+    // Data Stores
+    const [rawRankings, setRawRankings] = useState([]); // List of personIds from initial fetch
+    const [peopleData, setPeopleData] = useState({}); // Map: personId -> { name, results: { compId: { skewb: [...] } } }
+    const [compDates, setCompDates] = useState({}); // Map: compId -> dateString (YYYY-MM-DD)
+    
+    // Derived State: The calculated ranking based on selectedDate
+    const computedRanking = useMemo(() => {
+        if (status !== "ready") return [];
+
+        const ranking = [];
+        const targetDateObj = new Date(selectedDate);
+
+        Object.values(peopleData).forEach(person => {
+            let bestTime = Infinity;
+            let bestCompId = null;
+
+            // person.results is like { "CompName": { "skewb": [...] }, ... }
+            if (!person.results) return;
+
+            Object.entries(person.results).forEach(([compId, events]) => {
+                const compDateStr = compDates[compId];
+                if (!compDateStr) return; // Should not happen if data fetched correctly
+
+                const compDateObj = new Date(compDateStr);
+                
+                // Time Travel Logic: Only include if comp happened on or before target date
+                if (compDateObj <= targetDateObj) {
+                    if (events.skewb) { // We are hardcoding for skewb based on prompt
+                        events.skewb.forEach(round => {
+                            if (round.best > 0 && round.best < bestTime) {
+                                bestTime = round.best;
+                                bestCompId = compId;
+                            }
+                        });
+                    }
+                }
+            });
+
+            if (bestTime !== Infinity) {
+                ranking.push({
+                    personId: person.id,
+                    name: person.name,
+                    best: bestTime,
+                    compName: bestCompId, // ID acts as name usually in these JSONs
+                    date: compDates[bestCompId]
+                });
+            }
+        });
+
+        // Sort by best time (ascending)
+        return ranking.sort((a, b) => a.best - b.best);
+
+    }, [peopleData, compDates, selectedDate, status]);
+
+    // Handlers
+    const fetchAllData = async () => {
+        setStatus("fetching_list");
+        setErrorMsg("");
+        setPeopleData({});
+        setCompDates({});
+        setProgress({ current: 0, total: 0, label: "Initializing..." });
+
+        try {
+            // 1. Fetch Ranking List
+            setProgress({ current: 0, total: 100, label: "Fetching Ranking List..." });
+            let rankingList = await smartFetch(rankingUrl);
+            
+            // Robustness: Handle case where API/Proxy returns an object wrapper or error object
+            if (rankingList && !Array.isArray(rankingList) && Array.isArray(rankingList.items)) {
+                rankingList = rankingList.items;
+            }
+
+            if (!Array.isArray(rankingList)) {
+                console.error("Invalid Ranking Data:", rankingList);
+                throw new Error("Received invalid ranking data. Expected a JSON array.");
+            }
+            
+            // Filter to get unique Person IDs. 
+            // The raw file is an array of objects.
+            const personIds = rankingList.map(r => r.personId);
+            setRawRankings(personIds);
+
+            // 2. Fetch People Details
+            setStatus("fetching_people");
+            const tempPeopleData = {};
+            const uniqueCompIds = new Set();
+            
+            let peopleLoaded = 0;
+            const totalPeople = personIds.length;
+            setProgress({ current: 0, total: totalPeople, label: "Fetching Competitor Profiles" });
+
+            const peoplePromises = personIds.map(pid => 
+                requestQueue.add(async () => {
+                    const pUrl = `https://raw.githubusercontent.com/robiningelbrecht/wca-rest-api/master/api/persons/${pid}.json`;
+                    try {
+                        const pData = await smartFetch(pUrl);
+                        tempPeopleData[pid] = {
+                            id: pData.id,
+                            name: pData.name,
+                            results: pData.results
+                        };
+                        
+                        if (pData.results) {
+                            Object.keys(pData.results).forEach(compId => {
+                                if (pData.results[compId].skewb) {
+                                    uniqueCompIds.add(compId);
+                                }
+                            });
+                        }
+                    } catch (e) {
+                        console.warn(`Failed to fetch person ${pid}`, e);
+                    } finally {
+                        peopleLoaded++;
+                        setProgress(prev => ({ ...prev, current: peopleLoaded }));
+                    }
+                })
+            );
+
+            await Promise.all(peoplePromises);
+            setPeopleData(tempPeopleData);
+
+            // 3. Fetch Competition Dates
+            setStatus("fetching_comps");
+            const tempCompDates = {};
+            const compIdsArray = Array.from(uniqueCompIds);
+            let compsLoaded = 0;
+            const totalComps = compIdsArray.length;
+            
+            setProgress({ current: 0, total: totalComps, label: "Fetching Competition Dates" });
+
+            const compPromises = compIdsArray.map(cid => 
+                requestQueue.add(async () => {
+                    const cUrl = `https://raw.githubusercontent.com/robiningelbrecht/wca-rest-api/master/api/competitions/${cid}.json`;
+                    try {
+                        const cData = await smartFetch(cUrl);
+                        tempCompDates[cid] = cData.date.from; // Use start date
+                    } catch (e) {
+                        console.warn(`Failed to fetch comp ${cid}`, e);
+                    } finally {
+                        compsLoaded++;
+                        setProgress(prev => ({ ...prev, current: compsLoaded }));
+                    }
+                })
+            );
+
+            await Promise.all(compPromises);
+            setCompDates(tempCompDates);
+
+            setStatus("ready");
+
+        } catch (err) {
+            console.error(err);
+            setErrorMsg(err.message || "An unexpected error occurred.");
+            setStatus("error");
+        }
+    };
+
+    return (
+        <div className="min-h-screen pb-12 bg-slate-50 text-slate-900 font-sans">
+             {/* Styles for scrollbar hiding */}
+             <style>{`
+                .scrollbar-hide::-webkit-scrollbar { display: none; }
+                .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+            `}</style>
+
+            {/* Header */}
+            <div className="bg-white border-b border-slate-200 sticky top-0 z-10">
+                <div className="max-w-5xl mx-auto px-4 py-4">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                        <div className="flex items-center gap-3">
+                            <div className="p-2 bg-blue-600 rounded-lg text-white">
+                                <Trophy size={20} />
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-bold text-slate-900">WCA Time Machine</h1>
+                                <p className="text-sm text-slate-500">Historical Rankings Explorer</p>
+                            </div>
+                        </div>
+                        
+                        <div className="flex items-center gap-3">
+                            <label className="flex items-center gap-2 bg-slate-100 px-3 py-2 rounded-lg border border-slate-200">
+                                <span className="text-slate-500"><Calendar size={20} /></span>
+                                <input 
+                                    type="date" 
+                                    className="bg-transparent border-none outline-none text-sm font-medium text-slate-700 w-32"
+                                    value={selectedDate}
+                                    onChange={(e) => setSelectedDate(e.target.value)}
+                                    disabled={status !== "ready" && status !== "idle"}
+                                />
+                            </label>
+                            
+                            <button 
+                                onClick={fetchAllData}
+                                disabled={status !== "idle" && status !== "ready" && status !== "error"}
+                                className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-all ${
+                                    status === "idle" || status === "ready" || status === "error"
+                                    ? "bg-blue-600 hover:bg-blue-700 text-white shadow-md hover:shadow-lg"
+                                    : "bg-slate-100 text-slate-400 cursor-not-allowed"
+                                }`}
+                            >
+                                <RefreshCw size={20} className={status === "idle" ? "" : "animate-spin"} />
+                                {status === "idle" ? "Load Data" : "Reload Data"}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <main className="max-w-5xl mx-auto px-4 py-8">
+                
+                {/* URL Config */}
+                <div className="mb-8">
+                    <label className="block text-xs font-semibold uppercase text-slate-500 mb-2">
+                        Data Source (WCA API JSON)
+                    </label>
+                    <div className="flex gap-2">
+                        <input 
+                            type="text" 
+                            value={rankingUrl}
+                            onChange={(e) => setRankingUrl(e.target.value)}
+                            className="flex-1 bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            placeholder="Enter raw GitHub URL for ranking..."
+                        />
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">Default: Hong Kong Skewb Single Rankings</p>
+                </div>
+
+                {/* Error State */}
+                {status === "error" && (
+                    <div className="bg-red-50 border border-red-200 rounded-xl p-4 mb-8 flex items-start gap-3">
+                        <div className="text-red-500 mt-1"><AlertTriangle size={20} /></div>
+                        <div>
+                            <h3 className="font-semibold text-red-900">Error Loading Data</h3>
+                            <p className="text-sm text-red-700">{errorMsg}</p>
+                            <p className="text-xs text-red-600 mt-2">Check your internet connection or try a different URL. If using a custom URL, ensure it points to a valid JSON file.</p>
+                        </div>
+                    </div>
+                )}
+
+                {/* Progress Bar */}
+                {(status === "fetching_list" || status === "fetching_people" || status === "fetching_comps") && (
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 mb-8 animate-in fade-in slide-in-from-bottom-4">
+                        <h3 className="font-semibold text-lg mb-4">Building Database...</h3>
+                        <ProgressBar 
+                            current={progress.current} 
+                            total={progress.total} 
+                            label={progress.label} 
+                        />
+                        <p className="text-xs text-slate-400 text-center">
+                            Fetching data from robiningelbrecht/wca-rest-api via GitHub. 
+                            Please wait while we reconstruct history.
+                        </p>
+                    </div>
+                )}
+
+                {/* Results Area */}
+                {(status === "ready") && (
+                    <div>
+                        <div className="flex items-center justify-between mb-4">
+                            <h2 className="text-lg font-bold text-slate-800">
+                                Rankings as of {new Date(selectedDate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}
+                            </h2>
+                            <span className="px-3 py-1 bg-blue-50 text-blue-700 rounded-full text-xs font-semibold">
+                                {computedRanking.length} Solvers
+                            </span>
+                        </div>
+                        
+                        <RankingTable data={computedRanking} loading={false} />
+                    </div>
+                )}
+                
+                {/* Empty State / Intro */}
+                {status === "idle" && (
+                    <div className="text-center py-20 bg-white rounded-xl border border-dashed border-slate-300">
+                        <div className="inline-flex items-center justify-center w-16 h-16 bg-blue-50 text-blue-600 rounded-full mb-4">
+                            <Download size={32} />
+                        </div>
+                        <h2 className="text-xl font-bold text-slate-900 mb-2">Ready to Time Travel</h2>
+                        <p className="text-slate-500 max-w-md mx-auto mb-6">
+                            Click "Load Data" to fetch the latest Hong Kong Skewb data, retrieve historical context, and generate time-specific rankings.
+                        </p>
+                        <button 
+                            onClick={fetchAllData}
+                            className="inline-flex items-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-lg hover:shadow-xl transition-all transform hover:-translate-y-1"
+                        >
+                            Start Data Engine
+                        </button>
+                    </div>
+                )}
+
+            </main>
+        </div>
+    );
+}
